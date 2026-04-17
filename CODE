@@ -1,0 +1,608 @@
+// ================================================================
+//  MRSEILA — Google Earth Engine Script
+//  Studi: Kualitas Lingkungan Ekologis, Kab. Merauke, Papua
+//  Tahun Analisis: 2006, 2016, 2026
+//  Indikator: NDVI, WET, NDBSI, LST
+//  Zona: Konsesi (Intervensi) & Kontrol
+// ================================================================
+// Referensi:
+// Guo et al. (2025) MRSEILA: A modified remote sensing ecological
+// index using local adaptability. Ecological Informatics 90, 103238.
+// https://doi.org/10.1016/j.ecoinf.2025.103238
+// ================================================================
+
+
+// ================================================================
+// BAGIAN 1: LOAD BATAS WILAYAH DARI ASSET GEE
+// ================================================================
+// Asset tersimpan di project: my-project-1-440113
+// Pastikan asset sudah di-share atau Anda login sebagai pemilik project
+
+var BATAS_GABUNGAN = ee.FeatureCollection(
+  'projects/my-project-1-440113/assets/BATAS_WILAYAH_GABUNGAN'
+);
+var BATAS_KONSESI = ee.FeatureCollection(
+  'projects/my-project-1-440113/assets/BATAS_WILAYAH_KONSESI_1'
+);
+var BATAS_KONTROL = ee.FeatureCollection(
+  'projects/my-project-1-440113/assets/BATAS_WILAYAH_KONTROL_1'
+);
+
+// Dissolve menjadi satu poligon (geometry)
+var aoi_gabungan = BATAS_GABUNGAN.geometry().dissolve({maxError: 1});
+var aoi_konsesi  = BATAS_KONSESI.geometry().dissolve({maxError: 1});
+var aoi_kontrol  = BATAS_KONTROL.geometry().dissolve({maxError: 1});
+
+// Verifikasi: cetak jumlah fitur
+print('Fitur GABUNGAN:', BATAS_GABUNGAN.size());
+print('Fitur KONSESI:', BATAS_KONSESI.size());
+print('Fitur KONTROL:', BATAS_KONTROL.size());
+
+// Visualisasi batas wilayah
+Map.centerObject(aoi_gabungan, 8);
+Map.addLayer(aoi_gabungan, {color: '808080', fillColor: '00000000'}, 'Batas Gabungan', false);
+Map.addLayer(aoi_konsesi,  {color: 'FF0000', fillColor: 'FF000033'}, 'Zona Konsesi (Intervensi)');
+Map.addLayer(aoi_kontrol,  {color: '0000FF', fillColor: '0000FF33'}, 'Zona Kontrol');
+
+
+// ================================================================
+// BAGIAN 2: KONFIGURASI SENSOR BERDASARKAN TAHUN
+// ================================================================
+// 2006 → Landsat 5 TM (C2 L2)   : Band B3=Red, B4=NIR, B5=SWIR1, B7=SWIR2
+// 2016 → Landsat 8 OLI (C2 L2)  : Band B4=Red, B5=NIR, B6=SWIR1, B7=SWIR2
+// 2026 → Landsat 9 OLI (C2 L2)  : Band B4=Red, B5=NIR, B6=SWIR1, B7=SWIR2
+// Musim kering Papua: April–Oktober (kurangi awan)
+
+var SENSOR_CONFIG = {
+  2006: {
+    collection : 'LANDSAT/LT05/C02/T1_L2',
+    dateStart  : '2006-04-01',
+    dateEnd    : '2006-10-31',
+    blue  : 'SR_B1', green : 'SR_B2', red   : 'SR_B3',
+    nir   : 'SR_B4', swir1 : 'SR_B5', swir2 : 'SR_B7',
+    thermal: 'ST_B6',
+    // Koefisien Tasseled Cap Wetness untuk Landsat 5 TM (Crist, 1985)
+    wet_coef: {B1: 0.0315, B2: 0.2021, B3: 0.3102, B4: 0.1594, B5: -0.6806, B7: -0.6109},
+    label  : 'Landsat5_TM'
+  },
+  2016: {
+    collection : 'LANDSAT/LC08/C02/T1_L2',
+    dateStart  : '2016-04-01',
+    dateEnd    : '2016-10-31',
+    blue  : 'SR_B2', green : 'SR_B3', red   : 'SR_B4',
+    nir   : 'SR_B5', swir1 : 'SR_B6', swir2 : 'SR_B7',
+    thermal: 'ST_B10',
+    // Koefisien Tasseled Cap Wetness untuk Landsat 8 OLI (Baig et al., 2014)
+    wet_coef: {B1: 0.1511, B2: 0.1973, B3: 0.3283, B4: 0.3407, B5: -0.7117, B7: -0.4559},
+    label  : 'Landsat8_OLI'
+  },
+  2026: {
+    collection : 'LANDSAT/LC09/C02/T1_L2',
+    dateStart  : '2026-04-01',
+    dateEnd    : '2026-10-31',
+    blue  : 'SR_B2', green : 'SR_B3', red   : 'SR_B4',
+    nir   : 'SR_B5', swir1 : 'SR_B6', swir2 : 'SR_B7',
+    thermal: 'ST_B10',
+    // Koefisien Tasseled Cap Wetness untuk Landsat 9 OLI (sama dengan L8)
+    wet_coef: {B1: 0.1511, B2: 0.1973, B3: 0.3283, B4: 0.3407, B5: -0.7117, B7: -0.4559},
+    label  : 'Landsat9_OLI'
+  }
+};
+
+
+// ================================================================
+// BAGIAN 3: FUNGSI PRAPEMROSESAN
+// ================================================================
+
+// -- 3.1 Masking Awan (Landsat Collection 2 QA_PIXEL) --
+function maskCloudL2(image) {
+  var qa = image.select('QA_PIXEL');
+  // Bit 3: Awan | Bit 4: Cloud Shadow | Bit 1: Dilated Cloud
+  var mask = qa.bitwiseAnd(1 << 1).eq(0)
+    .and(qa.bitwiseAnd(1 << 3).eq(0))
+    .and(qa.bitwiseAnd(1 << 4).eq(0));
+  return image.updateMask(mask).copyProperties(image, ['system:time_start']);
+}
+
+// -- 3.2 Scaling Factor Landsat Collection 2 --
+function applyScaleL2(image, thermalBand) {
+  var optical = image.select('SR_B.*').multiply(0.0000275).add(-0.2);
+  var thermal = image.select(thermalBand).multiply(0.00341802).add(149.0); // Kelvin
+  return image.addBands(optical, null, true).addBands(thermal, null, true);
+}
+
+// -- 3.3 Load & Komposit Median per Tahun --
+function loadImageByYear(tahun, aoi) {
+  var cfg    = SENSOR_CONFIG[tahun];
+  var raw    = ee.ImageCollection(cfg.collection)
+    .filterBounds(aoi)
+    .filterDate(cfg.dateStart, cfg.dateEnd)
+    .map(maskCloudL2)
+    .map(function(img) { return applyScaleL2(img, cfg.thermal); });
+  
+  // Cek jumlah scene yang tersedia
+  print('Tahun ' + tahun + ' — jumlah scene:', raw.size());
+  
+  // Median komposit
+  return raw.median().clip(aoi);
+}
+
+
+// ================================================================
+// BAGIAN 4: FUNGSI PERHITUNGAN INDIKATOR BIOFISIK
+// ================================================================
+
+// -- 4.1 NDVI (Normalized Difference Vegetation Index) --
+// Rumus: (NIR - Red) / (NIR + Red)
+// Interpretasi: Nilai tinggi (→1) = vegetasi lebat; rendah (→0) = lahan terbuka
+function calcNDVI(image, cfg) {
+  return image.normalizedDifference([cfg.nir, cfg.red]).rename('NDVI')
+    .set('indikator', 'NDVI');
+}
+
+// -- 4.2 WET (Tasseled Cap Wetness) --
+// Menggunakan koefisien sensor-spesifik
+// Interpretasi: Nilai tinggi = kelembapan tinggi (vegetasi/air)
+function calcWET(image, cfg) {
+  var c = cfg.wet_coef;
+  return image.expression(
+    'B1*c1 + B2*c2 + B3*c3 + B4*c4 + B5*c5 + B7*c7',
+    {
+      B1: image.select(cfg.blue),  c1: c.B1,
+      B2: image.select(cfg.green), c2: c.B2,
+      B3: image.select(cfg.red),   c3: c.B3,
+      B4: image.select(cfg.nir),   c4: c.B4,
+      B5: image.select(cfg.swir1), c5: c.B5,
+      B7: image.select(cfg.swir2), c7: c.B7
+    }
+  ).rename('WET').set('indikator', 'WET');
+}
+
+// -- 4.3 NDBSI (Normalized Difference Bare Soil Index) --
+// Komposit IBI + SI (Xu 2008; Zha 2003)
+// Interpretasi: Nilai tinggi = tanah terbuka/lahan kering/terbangun
+function calcNDBSI(image, cfg) {
+  // Index-based Built-up Index (IBI)
+  var IBI = image.expression(
+    '(2*S1/(S1+N) - (N/(N+R) + G/(G+S1))) / (2*S1/(S1+N) + (N/(N+R) + G/(G+S1)))',
+    { S1: image.select(cfg.swir1), N: image.select(cfg.nir),
+      R : image.select(cfg.red),   G: image.select(cfg.green) }
+  );
+  // Soil Index (SI)
+  var SI = image.expression(
+    '((S1+R) - (N+B)) / ((S1+R) + (N+B))',
+    { S1: image.select(cfg.swir1), R: image.select(cfg.red),
+      N : image.select(cfg.nir),   B: image.select(cfg.blue) }
+  );
+  return IBI.add(SI).divide(2).rename('NDBSI')
+    .set('indikator', 'NDBSI');
+}
+
+// -- 4.4 LST (Land Surface Temperature) dalam °C --
+// Single-Channel Algorithm dengan koreksi emissivity berbasis NDVI
+// Interpretasi: Nilai tinggi = suhu permukaan tinggi (tegangan ekologis)
+function calcLST(image, cfg) {
+  var ndvi = image.normalizedDifference([cfg.nir, cfg.red]);
+  
+  // Fractional vegetation cover (Pv)
+  var Pv = ndvi.subtract(0.2).divide(0.5 - 0.2).pow(2).clamp(0, 1);
+  
+  // Land Surface Emissivity (LSE)
+  var LSE = Pv.multiply(0.004).add(0.986);
+  
+  // Brightness Temperature → LST (°C)
+  // BT dalam Kelvin dari scaling
+  var BT = image.select(cfg.thermal).subtract(273.15); // → °C
+  
+  // Panjang gelombang efektif (λ) per sensor
+  // L5 Band 6: 11.45μm | L8/L9 Band 10: 10.895μm
+  var lambda = (cfg.label === 'Landsat5_TM') ? 11.45e-6 : 10.895e-6;
+  var rho    = 0.01438; // Planck konstanta × c / Boltzmann
+  
+  var LST = BT.divide(
+    ee.Image(1).add(
+      BT.add(273.15).multiply(lambda / rho).multiply(LSE.log())
+    )
+  ).rename('LST').set('indikator', 'LST');
+  
+  return LST;
+}
+
+
+// ================================================================
+// BAGIAN 5: NORMALISASI MIN-MAX (0–1)
+// ================================================================
+// Catatan: NDBSI dan LST dinormalisasi terbalik agar konsistensi
+// arah: nilai tinggi = kondisi ekologi BURUK pada semua indikator
+// (untuk LST dan NDBSI, semakin tinggi nilai asli → semakin buruk)
+
+function normalizeMinMax(img_band, aoi, scale) {
+  var stats = img_band.reduceRegion({
+    reducer   : ee.Reducer.minMax(),
+    geometry  : aoi,
+    scale     : scale,
+    maxPixels : 1e11,
+    bestEffort: true,
+    tileScale : 4
+  });
+  var bandName = img_band.bandNames().get(0);
+  var minVal   = ee.Number(stats.get(ee.String(bandName).cat('_min')));
+  var maxVal   = ee.Number(stats.get(ee.String(bandName).cat('_max')));
+  
+  return img_band
+    .subtract(minVal)
+    .divide(maxVal.subtract(minVal))
+    .clamp(0, 1)
+    .rename(ee.String(bandName).cat('_nor'));
+}
+
+
+// ================================================================
+// BAGIAN 6: IMPROVED PCA + AUTOMATIC DIRECTION CORRECTION (ADC)
+// ================================================================
+// Inti algoritma MRSEILA (Guo et al., 2025)
+// Input  : Stack 4 indikator ternormalisasi (NDVI_nor, WET_nor, NDBSI_nor, LST_nor)
+// Output : Skor PC1 yang telah dikoreksi arahnya → MRSEILA
+
+function mrseila_PCA(stackImage, scale, region) {
+  var bandNames = stackImage.bandNames();
+  
+  // Mean centering
+  var meanDict = stackImage.reduceRegion({
+    reducer   : ee.Reducer.mean(),
+    geometry  : region,
+    scale     : scale,
+    maxPixels : 1e11,
+    bestEffort: true,
+    tileScale : 4
+  });
+  var means   = ee.Image.constant(meanDict.values(bandNames));
+  var centered = stackImage.subtract(means);
+  
+  var getNewBandNames = function(prefix) {
+    var seq = ee.List.sequence(1, bandNames.length());
+    return seq.map(function(b) {
+      return ee.String(prefix).cat(ee.Number(b).int());
+    });
+  };
+  
+  // Covariance matrix
+  var arrays   = centered.toArray();
+  var covar    = arrays.reduceRegion({
+    reducer   : ee.Reducer.centeredCovariance(),
+    geometry  : region,
+    scale     : scale,
+    maxPixels : 1e13,
+    tileScale : 16
+  });
+  
+  // Eigendecomposition
+  var covarArray   = ee.Array(covar.get('array'));
+  var eigens       = covarArray.eigen();
+  var eigenValues  = eigens.slice(1, 0, 1);
+  var eigenVectors = eigens.slice(1, 1);
+  
+  // PC scores
+  var arrayImage          = arrays.toArray(1);
+  var principalComponents = ee.Image(eigenVectors).matrixMultiply(arrayImage);
+  var sdImage = ee.Image(eigenValues.sqrt())
+                  .arrayProject([0])
+                  .arrayFlatten([getNewBandNames('sd')]);
+  
+  principalComponents = principalComponents
+    .arrayProject([0])
+    .arrayFlatten([getNewBandNames('pc')])
+    .divide(sdImage);
+  
+  var pc1 = principalComponents.select('pc1');
+  
+  // === Automatic Direction Correction (ADC) ===
+  // Prinsip: PC1 MRSEILA harus berkorelasi POSITIF dengan NDVI dan WET
+  // (kualitas ekologi baik = NDVI tinggi = skor MRSEILA tinggi)
+  // Jika loading NDVI (posisi 0) DAN WET (posisi 1) keduanya negatif → balik tanda
+  var ev_ndvi = ee.Number(ee.List(eigenVectors.toList().get(0)).get(0)); // NDVI loading
+  var ev_wet  = ee.Number(ee.List(eigenVectors.toList().get(0)).get(1)); // WET  loading
+  
+  var bothNeg = ev_ndvi.lte(0).multiply(ev_wet.lte(0));  // 1 jika keduanya negatif
+  
+  var pc1_corrected = ee.Image(
+    ee.Algorithms.If(
+      ee.Algorithms.IsEqual(bothNeg, 1),
+      pc1.multiply(-1),   // balik tanda → koreksi arah
+      pc1                 // tidak perlu koreksi
+    )
+  ).rename('MRSEILA');
+  
+  // Cetak info loading untuk verifikasi
+  print('Loading PC1 NDVI:', ev_ndvi);
+  print('Loading PC1 WET :', ev_wet);
+  print('ADC Diterapkan (1=Ya, 0=Tidak):', bothNeg);
+  
+  return pc1_corrected;
+}
+
+
+// ================================================================
+// BAGIAN 7: FUNGSI UTAMA — PROSES LENGKAP PER TAHUN & ZONA
+// ================================================================
+
+function processZone(tahun, aoi, zonaLabel) {
+  var cfg   = SENSOR_CONFIG[tahun];
+  var scale = 30; // Resolusi Landsat (meter)
+  
+  print('=== Memproses: ' + zonaLabel + ' — ' + tahun + ' ===');
+  
+  // Load citra komposit
+  var img = loadImageByYear(tahun, aoi);
+  
+  // Hitung 4 indikator biofisik
+  var ndvi  = calcNDVI(img, cfg);
+  var wet   = calcWET(img, cfg);
+  var ndbsi = calcNDBSI(img, cfg);
+  var lst   = calcLST(img, cfg);
+  
+  // Gabungkan
+  var combined = ndvi.addBands([wet, ndbsi, lst]);
+  
+  // Normalisasi min-max per indikator
+  var ndvi_nor  = normalizeMinMax(combined.select('NDVI'),  aoi, scale);
+  var wet_nor   = normalizeMinMax(combined.select('WET'),   aoi, scale);
+  var ndbsi_nor = normalizeMinMax(combined.select('NDBSI'), aoi, scale);
+  var lst_nor   = normalizeMinMax(combined.select('LST'),   aoi, scale);
+  
+  // Stack ternormalisasi
+  var stack = ndvi_nor.addBands([wet_nor, ndbsi_nor, lst_nor]);
+  
+  // Hitung MRSEILA (Improved PCA + ADC)
+  var mrseila = mrseila_PCA(stack, scale, aoi);
+  
+  // Gabungkan semua untuk output
+  var output = stack.addBands(mrseila)
+    .addBands(combined)  // Tambahkan nilai asli (belum dinormalisasi)
+    .set({
+      'tahun': tahun,
+      'zona' : zonaLabel,
+      'sensor': cfg.label
+    });
+  
+  return output;
+}
+
+
+// ================================================================
+// BAGIAN 8: EKSEKUSI MULTI-TAHUN & VISUALISASI
+// ================================================================
+
+var TAHUN_LIST = [2006, 2016, 2026];
+
+// Palette visualisasi
+var palette_mrseila = ['#d73027','#f46d43','#fdae61','#fee08b',
+                        '#d9ef8b','#a6d96a','#66bd63','#1a9850'];
+var palette_ndvi    = ['#d73027','#ffffbf','#1a9850'];
+var palette_lst     = ['#313695','#ffffbf','#d73027'];
+var palette_ndbsi   = ['#1a9850','#ffffbf','#d73027'];
+var palette_wet     = ['#d73027','#ffffbf','#313695'];
+
+// Proses dan tampilkan setiap tahun
+TAHUN_LIST.forEach(function(tahun) {
+  
+  var result_konsesi = processZone(tahun, aoi_konsesi, 'Konsesi');
+  var result_kontrol = processZone(tahun, aoi_kontrol, 'Kontrol');
+  
+  // Tambahkan layer ke Map (nonaktifkan secara default, aktifkan manual)
+  Map.addLayer(result_konsesi.select('MRSEILA'),
+    {min: -2, max: 2, palette: palette_mrseila},
+    'MRSEILA Konsesi ' + tahun, false);
+  
+  Map.addLayer(result_kontrol.select('MRSEILA'),
+    {min: -2, max: 2, palette: palette_mrseila},
+    'MRSEILA Kontrol ' + tahun, false);
+  
+  Map.addLayer(result_konsesi.select('NDVI_nor'),
+    {min: 0, max: 1, palette: palette_ndvi},
+    'NDVI Konsesi ' + tahun, false);
+    
+  Map.addLayer(result_konsesi.select('LST_nor'),
+    {min: 0, max: 1, palette: palette_lst},
+    'LST Konsesi ' + tahun, false);
+  
+  // Statistik ringkas
+  var stats = result_konsesi.select('MRSEILA').reduceRegion({
+    reducer   : ee.Reducer.mean().combine(ee.Reducer.stdDev(), '', true),
+    geometry  : aoi_konsesi,
+    scale     : 30,
+    maxPixels : 1e11,
+    bestEffort: true
+  });
+  print('Statistik MRSEILA Konsesi ' + tahun + ':', stats);
+  
+  var stats_k = result_kontrol.select('MRSEILA').reduceRegion({
+    reducer   : ee.Reducer.mean().combine(ee.Reducer.stdDev(), '', true),
+    geometry  : aoi_kontrol,
+    scale     : 30,
+    maxPixels : 1e11,
+    bestEffort: true
+  });
+  print('Statistik MRSEILA Kontrol ' + tahun + ':', stats_k);
+});
+
+
+// ================================================================
+// BAGIAN 9: SAMPLING TITIK UNTUK EXPORT KE R STUDIO
+// ================================================================
+// Total 10.000 titik per tahun: 5.000 Konsesi + 5.000 Kontrol
+
+function exportSamplesForR(tahun, nPoints) {
+  var result_konsesi = processZone(tahun, aoi_konsesi, 'Konsesi');
+  var result_kontrol = processZone(tahun, aoi_kontrol, 'Kontrol');
+  
+  // Kolom yang akan dieksport
+  var bandExport = ['NDVI_nor','WET_nor','NDBSI_nor','LST_nor',
+                     'NDVI','WET','NDBSI','LST','MRSEILA'];
+  
+  // Sampling Zona Konsesi
+  var samples_konsesi = result_konsesi
+    .select(bandExport)
+    .addBands(ee.Image.constant(1).rename('zona_id'))   // 1 = Konsesi
+    .addBands(ee.Image.constant(tahun).rename('tahun'))
+    .sample({
+      region     : aoi_konsesi,
+      scale      : 30,
+      numPixels  : nPoints,
+      seed       : 42,
+      geometries : true
+    })
+    .map(function(f) {
+      return f.set('zona', 'Konsesi').set('tahun', tahun);
+    });
+  
+  // Sampling Zona Kontrol
+  var samples_kontrol = result_kontrol
+    .select(bandExport)
+    .addBands(ee.Image.constant(0).rename('zona_id'))   // 0 = Kontrol
+    .addBands(ee.Image.constant(tahun).rename('tahun'))
+    .sample({
+      region     : aoi_kontrol,
+      scale      : 30,
+      numPixels  : nPoints,
+      seed       : 42,
+      geometries : true
+    })
+    .map(function(f) {
+      return f.set('zona', 'Kontrol').set('tahun', tahun);
+    });
+  
+  var allSamples = samples_konsesi.merge(samples_kontrol);
+  print('Tahun ' + tahun + ' — Total sampel:', allSamples.size());
+  
+  return allSamples;
+}
+
+
+// ================================================================
+// BAGIAN 10: EXPORT KE GOOGLE DRIVE
+// ================================================================
+// PETUNJUK: Jalankan Tasks di panel kanan GEE setelah script dieksekusi
+// Semua file tersimpan di folder "MRSEILA_Merauke" di Google Drive Anda
+
+// -- EXPORT CSV (INPUT UTAMA UNTUK R STUDIO) --
+TAHUN_LIST.forEach(function(tahun) {
+  var samples = exportSamplesForR(tahun, 5000); // 5000 per zona = 10.000 total
+  
+  Export.table.toDrive({
+    collection     : samples,
+    description    : 'MRSEILA_Merauke_' + tahun,
+    folder         : 'MRSEILA_Merauke',
+    fileNamePrefix : 'MRSEILA_Merauke_' + tahun,
+    fileFormat     : 'CSV',
+    selectors      : ['zona','zona_id','tahun',
+                      'NDVI_nor','WET_nor','NDBSI_nor','LST_nor',
+                      'NDVI','WET','NDBSI','LST','MRSEILA']
+  });
+});
+
+// -- EXPORT RASTER MRSEILA SEBAGAI GEOTIFF --
+// Aktifkan blok di bawah jika membutuhkan raster untuk pemetaan di ArcGIS/QGIS
+
+/*
+TAHUN_LIST.forEach(function(tahun) {
+  var cfg = SENSOR_CONFIG[tahun];
+  
+  var raster_konsesi = processZone(tahun, aoi_konsesi, 'Konsesi');
+  var raster_kontrol = processZone(tahun, aoi_kontrol, 'Kontrol');
+  
+  // Export MRSEILA raster — Zona Konsesi
+  Export.image.toDrive({
+    image          : raster_konsesi.select('MRSEILA').toFloat(),
+    description    : 'MRSEILA_Raster_Konsesi_' + tahun,
+    folder         : 'MRSEILA_Merauke',
+    fileNamePrefix : 'MRSEILA_Raster_Konsesi_' + tahun,
+    region         : aoi_konsesi,
+    scale          : 30,
+    crs            : 'EPSG:32754',  // WGS84 / UTM Zone 54S (Merauke)
+    maxPixels      : 1e13
+  });
+  
+  // Export MRSEILA raster — Zona Kontrol
+  Export.image.toDrive({
+    image          : raster_kontrol.select('MRSEILA').toFloat(),
+    description    : 'MRSEILA_Raster_Kontrol_' + tahun,
+    folder         : 'MRSEILA_Merauke',
+    fileNamePrefix : 'MRSEILA_Raster_Kontrol_' + tahun,
+    region         : aoi_kontrol,
+    scale          : 30,
+    crs            : 'EPSG:32754',
+    maxPixels      : 1e13
+  });
+  
+  // Export stack indikator ternormalisasi
+  Export.image.toDrive({
+    image          : raster_konsesi
+                       .select(['NDVI_nor','WET_nor','NDBSI_nor','LST_nor'])
+                       .toFloat(),
+    description    : 'Indikator_Konsesi_' + tahun,
+    folder         : 'MRSEILA_Merauke',
+    fileNamePrefix : 'Indikator_Konsesi_' + tahun,
+    region         : aoi_konsesi,
+    scale          : 30,
+    crs            : 'EPSG:32754',
+    maxPixels      : 1e13
+  });
+});
+*/
+
+
+// ================================================================
+// BAGIAN 11: CHART TIME SERIES (OPSIONAL — TAMPIL DI GEE)
+// ================================================================
+
+// Chart rata-rata MRSEILA per tahun untuk setiap zona
+// Memerlukan pemrosesan ketiga tahun → gunakan hanya jika tidak timeout
+
+var makeChartData = function(tahun, aoi, zonaLabel) {
+  var r = processZone(tahun, aoi, zonaLabel);
+  var stats = r.select('MRSEILA').reduceRegion({
+    reducer: ee.Reducer.mean(),
+    geometry: aoi,
+    scale: 30,
+    maxPixels: 1e11,
+    bestEffort: true
+  });
+  return ee.Feature(null, {
+    tahun: tahun,
+    zona : zonaLabel,
+    mrseila_mean: stats.get('MRSEILA')
+  });
+};
+
+// Aktifkan jika tidak ada timeout:
+/*
+var chartFeatures = ee.FeatureCollection([
+  makeChartData(2006, aoi_konsesi, 'Konsesi'),
+  makeChartData(2016, aoi_konsesi, 'Konsesi'),
+  makeChartData(2026, aoi_konsesi, 'Konsesi'),
+  makeChartData(2006, aoi_kontrol, 'Kontrol'),
+  makeChartData(2016, aoi_kontrol, 'Kontrol'),
+  makeChartData(2026, aoi_kontrol, 'Kontrol')
+]);
+
+var chart = ui.Chart.feature.groups(chartFeatures, 'tahun', 'mrseila_mean', 'zona')
+  .setChartType('LineChart')
+  .setOptions({
+    title: 'Tren MRSEILA — Kabupaten Merauke (2006–2026)',
+    hAxis: {title: 'Tahun'},
+    vAxis: {title: 'Rata-rata Skor MRSEILA'},
+    colors: ['#E53935', '#1E88E5']
+  });
+print(chart);
+*/
+
+// ================================================================
+// END OF SCRIPT
+// Folder Output Google Drive: MRSEILA_Merauke/
+// File yang dihasilkan:
+//   - MRSEILA_Merauke_2006.csv
+//   - MRSEILA_Merauke_2016.csv
+//   - MRSEILA_Merauke_2026.csv
+// Selanjutnya: Import file CSV ke R Studio → jalankan MRSEILA_RStudio_Script.R
+// ================================================================
